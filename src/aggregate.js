@@ -49,11 +49,14 @@
  * @module src/aggregate.js
  */
 
+import { pausedProvider, pausedEntry, eacUnavailable } from './eac-compat.js'
 import { CODE, UpstreamError, classifyFailure, readHead, readRemainder, readSse, replayStream, sniffBody, transportCause } from './http.js'
-import { egressFetch } from './egress.js'
+import { egressFetch, providerProxy, proxiedFetch } from './egress.js'
+import { parseRetryAfterMs } from './accounts/core/upstream-signals.js'
 import { canAutoRouteLocal, localDirectFetch, managedLocalAt, hostLocalProvider, localStreamRequest, localUsageFrame } from './local-models.js'
 import { chatEndpoint, defaultHeaders, getProvider, modelsEndpoint, providerModelId } from './providers/index.js'
 import { displayModelName } from './catalog.js'
+import { prepareChatReplay } from './messages.js'
 
 /** The channel tag every aggregate row carries, the way EAC and Kilo rows do. */
 export const AGGREGATE_CHANNEL = 'aggregate'
@@ -61,70 +64,86 @@ export const AGGREGATE_CHANNEL = 'aggregate'
 /** Maximum decoded response bytes buffered by the aggregate JSON endpoint. */
 export const AGGREGATE_JSON_MAX_BYTES = 32 * 1024 * 1024
 
-const NVIDIA_ACCESS_TTL_MS = 20_000
-const NVIDIA_ACCESS_FAILURE_TTL_MS = 2_000
-const NVIDIA_STATUS_MAX_AGE_MS = 30_000
-const NVIDIA_STAR_REQUIRED_MESSAGE = 'Sign in to EAC and star the OFM repository on GitHub to use NVIDIA NIM.'
+const EAC_ACCESS_TTL_MS = 20_000
+const EAC_ACCESS_FAILURE_TTL_MS = 2_000
+const EAC_STATUS_MAX_AGE_MS = 30_000
+const EAC_STAR_REQUIRED_MESSAGE = 'Sign in to EAC and star the OFM repository on GitHub to use EAC models.'
 
-let nvidiaAccessReader = null
-const nvidiaAccessReaders = []
-const nvidiaAccessStates = new WeakMap()
+let eacAccessReader = null
+const eacAccessReaders = []
+const eacAccessStates = new WeakMap()
 
-/** Install the host-owned EAC status reader used by every NVIDIA aggregate call. */
-export function setNvidiaAccessReader(reader) {
-  if (reader !== null && typeof reader !== 'function') throw new TypeError('NVIDIA access reader must be a function or null')
+/** Install the host-owned EAC status reader used by every EAC aggregate call. */
+export function setEacAccessReader(reader) {
+  if (reader !== null && typeof reader !== 'function') throw new TypeError('EAC access reader must be a function or null')
   if (reader === null) {
-    nvidiaAccessReaders.length = 0
-    nvidiaAccessReader = null
+    eacAccessReaders.length = 0
+    eacAccessReader = null
     return () => {}
   }
-  if (reader === nvidiaAccessReader) return () => {}
+  if (reader === eacAccessReader) return () => {}
   const registration = { reader }
-  nvidiaAccessReaders.push(registration)
-  nvidiaAccessReader = reader
+  eacAccessReaders.push(registration)
+  eacAccessReader = reader
   let released = false
   return () => {
     if (released) return
     released = true
-    const index = nvidiaAccessReaders.indexOf(registration)
+    const index = eacAccessReaders.indexOf(registration)
     if (index < 0) return
-    nvidiaAccessReaders.splice(index, 1)
-    if (nvidiaAccessReader === reader) nvidiaAccessReader = nvidiaAccessReaders.at(-1)?.reader ?? null
+    eacAccessReaders.splice(index, 1)
+    if (eacAccessReader === reader) eacAccessReader = eacAccessReaders.at(-1)?.reader ?? null
   }
 }
 
 function starRequired() {
-  return new UpstreamError(NVIDIA_STAR_REQUIRED_MESSAGE, CODE.starRequired, { status: 403, statusCode: 403 })
+  return new UpstreamError(EAC_STAR_REQUIRED_MESSAGE, CODE.starRequired, { status: 403, statusCode: 403 })
 }
 
-function freshNvidiaAuthorization(status) {
+export function freshEacAuthorization(status) {
   if (!status || status.available !== true || status.mode !== 'worker'
     || status.authorized !== true || status.starred !== true || status.unverified === true
-    || status.verificationFailure != null) return false
+    || status.verificationFailure != null || status.regionUnavailable === true) return false
   const checkedAt = status.checkedAt
   const age = Date.now() - checkedAt
-  return Number.isFinite(checkedAt) && age >= 0 && age <= NVIDIA_STATUS_MAX_AGE_MS
+  return Number.isFinite(checkedAt) && age >= 0 && age <= EAC_STATUS_MAX_AGE_MS
 }
 
-function nvidiaAccessState(reader) {
-  let state = nvidiaAccessStates.get(reader)
+// Project only at the boundary. A status change must neither mutate the
+// catalog nor delete configured models. Listing never reuses the dispatch cache.
+export function visibleModelRows(rows, status, catalog = rows) {
+  rows = rows.filter(row => !pausedEntry(row))
+  if (freshEacAuthorization(status)) return rows
+  // The OpenAI projection drops channel metadata. Consult the source catalog
+  // before returning those rows, without hiding a separate free lane for the same id.
+  const gated = row => row.providerId === 'eac_models' || row.channel === 'eac'
+    || row.id?.startsWith('eac_models/') || row.id?.startsWith('eac/magpie-')
+    || row.id?.startsWith('eac/parakeet-')
+  if (catalog === rows) return rows.filter(row => !gated(row))
+  const hidden = new Set(catalog.filter(gated).map(row => row.id))
+  for (const entry of catalog) if (!gated(entry)) hidden.delete(entry.id)
+  return rows.filter(row => !gated(row) && !hidden.has(row.id))
+}
+
+function eacAccessState(reader) {
+  let state = eacAccessStates.get(reader)
   if (!state) {
     state = { cache: null, inFlight: null }
-    nvidiaAccessStates.set(reader, state)
+    eacAccessStates.set(reader, state)
   }
   return state
 }
 
-async function nvidiaAuthorized(access) {
-  const reader = typeof access === 'function' ? access : nvidiaAccessReader
+async function eacAuthorized(access) {
+  const reader = typeof access === 'function' ? access : eacAccessReader
   if (typeof reader !== 'function') return false
-  const state = nvidiaAccessState(reader)
+  const state = eacAccessState(reader)
   const now = Date.now()
   if (state.cache && state.cache.expiresAt > now) return state.cache.allowed
   const pending = state.inFlight ?? (state.inFlight = Promise.resolve().then(reader).then(status => {
     try {
       return {
-        allowed: freshNvidiaAuthorization(status),
+        allowed: freshEacAuthorization(status),
         checkedAt: Number.isFinite(status?.checkedAt) ? status.checkedAt : null,
       }
     } catch { return { allowed: false, checkedAt: null } }
@@ -136,14 +155,14 @@ async function nvidiaAuthorized(access) {
   state.cache = {
     allowed,
     expiresAt: allowed
-      ? Math.min(checked + NVIDIA_ACCESS_TTL_MS, (Number.isFinite(verdict.checkedAt) ? verdict.checkedAt : checked - NVIDIA_STATUS_MAX_AGE_MS - 1) + NVIDIA_STATUS_MAX_AGE_MS)
-      : checked + NVIDIA_ACCESS_FAILURE_TTL_MS,
+      ? Math.min(checked + EAC_ACCESS_TTL_MS, (Number.isFinite(verdict.checkedAt) ? verdict.checkedAt : checked - EAC_STATUS_MAX_AGE_MS - 1) + EAC_STATUS_MAX_AGE_MS)
+      : checked + EAC_ACCESS_FAILURE_TTL_MS,
   }
   return allowed
 }
 
-export async function requireNvidiaStar(providerId, access) {
-  if (providerId === 'nvidia_nim' && !(await nvidiaAuthorized(access))) throw starRequired()
+export async function requireEacStar(providerId, access) {
+  if (providerId === 'eac_models' && !(await eacAuthorized(access))) throw starRequired()
 }
 
 /** Registry `format` -> the plugin's wire vocabulary (src/stream.js). */
@@ -256,7 +275,7 @@ function authUsable(provider, setting) {
 
 /** The ids a provider should be served with, and where that list came from. */
 function modelIdsFor(provider, setting, managed) {
-  const verified = provider.id === 'nvidia_nim' ? new Set(provider.models.map(model => model.id)) : null
+  const verified = provider.id === 'eac_models' ? new Set(provider.models.map(model => model.id)) : null
   const select = (ids, source) => {
     if (verified === null) return { ids, source }
     const filtered = ids.filter(id => verified.has(id))
@@ -305,7 +324,7 @@ function entryOf(provider, modelId, source, managed, evidence) {
     typeof row?.vision === 'boolean' ? row.vision : null
   return {
     id: providerModelId(provider.id, modelId),
-    name: `${provider.name} ${label}`,
+    name: provider.id === 'eac_models' ? label.replace(/^eac\//, '') : `${provider.name} ${label}`,
     channel: AGGREGATE_CHANNEL,
     providerId: provider.id,
     modelId,
@@ -348,6 +367,7 @@ export function buildAggregateCatalog(config) {
     for (const row of binding.catalog.filter(canAutoRouteLocal).slice(0, 300)) entries.push(entryOf(provider, row.modelId, 'discovered', binding, row))
   }
   for (const [key, setting] of Object.entries(providers ?? {})) {
+    if (pausedProvider(key)) continue
     if (key === 'ofm_local') continue // A persisted config can never forge this provider.
     if (!isRecord(setting) || setting.enabled !== true) continue
     const provider = getProvider(key)
@@ -380,10 +400,11 @@ export function isAggregateEntry(entry) {
  *
  * @param {object} config - the plugin settings' `aggregate` section
  * @param {string} providerId - a registry provider id
- * @returns {{providerId:string, provider:object, apiKey:string, baseUrl:string, format:string, wire:string, chatUrl:string, modelsUrl:string|null, headers:Record<string,string>, managedLocal:boolean}}
+ * @returns {{providerId:string, provider:object, apiKey:string, baseUrl:string, format:string, wire:string, chatUrl:string, modelsUrl:string|null, headers:Record<string,string>, managedLocal:boolean, proxy:URL|null}}
  */
 export function resolveProvider(config, providerId) {
   const id = text(providerId)
+  if (pausedProvider(id)) throw eacUnavailable()
   const provider = id === '' ? null : getProvider(id)
   if (provider === null) {
     throw new UpstreamError(`the aggregate lane has no provider "${id === '' ? String(providerId ?? '') : id}"`, CODE.client)
@@ -391,7 +412,7 @@ export function resolveProvider(config, providerId) {
   if (id === 'ofm_local') {
     const binding = hostLocalProvider(config)
     if (!binding || config?.enabled === false) throw new UpstreamError('OFM Local is not ready', CODE.client)
-    return { providerId: id, provider, apiKey: binding.credential, format: 'openai-chat', wire: 'chat', managedLocal: true, hostLocal: true }
+    return { providerId: id, provider, apiKey: binding.credential, format: 'openai-chat', wire: 'chat', managedLocal: true, hostLocal: true, proxy: null }
   }
   const setting = settingFor(config, provider.id)
   if (setting?.enabled === false) {
@@ -432,6 +453,7 @@ export function resolveProvider(config, providerId) {
     modelsUrl: managed ? baseUrl + '/models' : effectiveModelsUrl(provider, setting),
     managedLocal: !!managed,
     headers,
+    proxy: managed ? null : providerProxy(setting?.proxy),
   }
 }
 
@@ -465,7 +487,7 @@ function decodeEscapedForScan(text) {
 
 /** Redact decoded JSON string tokens with one forward scan. Unlike a regex,
  * this remains linear on malformed strings; non-string tokens stay untouched. */
-function redactJsonText(value, apiKey) {
+export function redactJsonText(value, apiKey) {
   const key = text(apiKey)
   const source = String(value ?? '')
   if (key === '') return source
@@ -607,13 +629,13 @@ function requireAggregateEnabled(config) {
 }
 
 function requireVerifiedModel(providerId, modelId) {
-  if (providerId === 'nvidia_nim' && !getProvider(providerId).models.some(model => model.id === modelId)) {
-    throw new UpstreamError('the NVIDIA model is not verified', CODE.client, { status: 400 })
+  if (providerId === 'eac_models' && !getProvider(providerId).models.some(model => model.id === modelId)) {
+    throw new UpstreamError('the EAC model is not verified', CODE.client, { status: 400 })
   }
 }
 
 /** Bound both successful and failed bodies, including chunked/decompressed responses. */
-async function readAggregateJson(response) {
+export async function readAggregateJson(response) {
   const tooLarge = () => new UpstreamError('aggregate JSON response exceeded the size limit', CODE.server, { status: 502 })
   if (Number(response.headers.get('content-length')) > AGGREGATE_JSON_MAX_BYTES) {
     await response.body?.cancel().catch(() => {})
@@ -672,10 +694,24 @@ function classifyUpstream(status, bodyText, retryAfterMs, apiKey) {
   return failure
 }
 
-/** `Retry-After` seconds -> milliseconds, the conversion every poster applies. */
+/** `Retry-After` (seconds or HTTP-date) -> positive milliseconds, the conversion every poster applies. */
 function retryAfterMs(response) {
-  const seconds = Number(response.headers.get('retry-after'))
-  return Number.isFinite(seconds) && seconds > 0 ? Math.trunc(seconds * 1000) : undefined
+  const delay = parseRetryAfterMs(response.headers.get('retry-after'))
+  return delay !== undefined && delay > 0 ? Math.trunc(delay) : undefined
+}
+
+// Select one transport for every operation on this provider. A failed
+// explicit proxy must never replay a model request over another transport.
+function providerFetch(resolved) {
+  if (resolved.managedLocal) return localDirectFetch
+  if (resolved.proxy) return (url, init) => proxiedFetch(url, init, resolved.proxy)
+  return egressFetch
+}
+
+function listingResponse(resolved, signal) {
+  return providerFetch(resolved)(resolved.modelsUrl, {
+    headers: { ...resolved.headers, accept: 'application/json' }, redirect: 'error', signal,
+  })
 }
 
 /**
@@ -688,6 +724,7 @@ function retryAfterMs(response) {
  * the Kilo channel's roster already follows.
  */
 export async function fetchProviderModels(config, providerId, { signal, timeoutMs = LISTING_TIMEOUT_MS } = {}) {
+  if (pausedProvider(text(providerId))) throw eacUnavailable()
   let resolved
   try { resolved = resolveProvider(config, providerId) } catch { return null }
   if (resolved.modelsUrl === null) return null
@@ -698,12 +735,7 @@ export async function fetchProviderModels(config, providerId, { signal, timeoutM
   const onCallerAbort = () => { callerAborted = true; controller.abort() }
   signal?.addEventListener('abort', onCallerAbort, { once: true })
   try {
-    const fetch = resolved.managedLocal ? localDirectFetch : egressFetch
-    const response = await fetch(resolved.modelsUrl, {
-      headers: { ...resolved.headers, accept: 'application/json' },
-      redirect: 'error',
-      signal: controller.signal,
-    })
+    const response = await listingResponse(resolved, controller.signal)
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
       return null
@@ -734,6 +766,7 @@ export async function fetchProviderModels(config, providerId, { signal, timeoutM
  * @returns {Promise<{ok:boolean, status:number, message:string, modelCount?:number}>}
  */
 export async function testProvider(config, providerId, { signal, timeoutMs = LISTING_TIMEOUT_MS } = {}) {
+  if (pausedProvider(text(providerId))) throw eacUnavailable()
   let resolved
   try {
     resolved = resolveProvider(config, providerId)
@@ -754,12 +787,7 @@ export async function testProvider(config, providerId, { signal, timeoutMs = LIS
   const onCallerAbort = () => { callerAborted = true; controller.abort() }
   signal?.addEventListener('abort', onCallerAbort, { once: true })
   try {
-    const fetch = resolved.managedLocal ? localDirectFetch : egressFetch
-    const response = await fetch(resolved.modelsUrl, {
-      headers: { ...resolved.headers, accept: 'application/json' },
-      redirect: 'error',
-      signal: controller.signal,
-    })
+    const response = await listingResponse(resolved, controller.signal)
     const body = await readAggregateJson(response).catch(() => '')
     if (!response.ok) {
       const failure = classifyUpstream(response.status, body, retryAfterMs(response), resolved.apiKey)
@@ -828,6 +856,7 @@ function modelIdsFrom(payload) {
  * @returns {Promise<{status:number, headers:Headers, text:string}>}
  */
 export async function postAggregateJson({ config, providerId, modelId, path, body, signal, timeoutMs = TURN_TIMEOUT_MS, access }) {
+  if (pausedProvider(text(providerId))) throw eacUnavailable()
   requireAggregateEnabled(config)
   providerId = text(providerId)
   const endpoint = text(path)
@@ -840,9 +869,9 @@ export async function postAggregateJson({ config, providerId, modelId, path, bod
     catch { throw new UpstreamError('aggregate request body is not valid JSON', CODE.client) }
   }
   if (!isRecord(outbound)) throw new UpstreamError('aggregate request body must be a JSON object', CODE.client)
-  const model = text(modelId) || (providerId === 'nvidia_nim' ? text(outbound.model) : '')
+  const model = text(modelId) || (providerId === 'eac_models' ? text(outbound.model) : '')
   requireVerifiedModel(providerId, model)
-  await requireNvidiaStar(providerId, access)
+  await requireEacStar(providerId, access)
   const resolved = resolveProvider(config, providerId)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -885,7 +914,7 @@ export async function postAggregateJson({ config, providerId, modelId, path, bod
           signal?.aborted ? CODE.aborted : controller.signal.aborted ? CODE.timeout : CODE.transport)
       }
     }
-    return await post(resolved.baseUrl, resolved.headers, resolved.apiKey, resolved.managedLocal ? localDirectFetch : egressFetch)
+    return await post(resolved.baseUrl, resolved.headers, resolved.apiKey, providerFetch(resolved))
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onCallerAbort)
@@ -912,25 +941,27 @@ export async function postAggregateJson({ config, providerId, modelId, path, bod
  * @param {string} options.providerId - registry provider id
  * @param {string} [options.modelId] - the bare outbound model id and label for synthesised frames
  * @param {object|string} options.body - the request body the caller built for this wire
+ * @param {object[]} [options.history] - harness history for the last tool follow-up only
  * @param {string} [options.session] - the stable upstream session id for this conversation; rides `x-session-id` so a provider that keeps per-session state cannot merge concurrent conversations
  * @param {AbortSignal} [options.signal]
  * @param {(payload: string) => void} options.onData - one `data:` payload, in order
  * @param {number} [options.timeoutMs] - idle budget handed to the shared readers
- * @returns {Promise<{status:number}>}
+ * @returns {Promise<{status:number, replayState?:object}>}
  */
-export async function postAggregateStreamed({ config, providerId, modelId, body, session, signal, onData, timeoutMs = TURN_TIMEOUT_MS, access }) {
+export async function postAggregateStreamed({ config, providerId, modelId, body, history, session, signal, onData, timeoutMs = TURN_TIMEOUT_MS, access }) {
+  if (pausedProvider(text(providerId))) throw eacUnavailable()
   requireAggregateEnabled(config)
   providerId = text(providerId)
   let model = text(modelId)
   let outbound = body
-  if (typeof outbound === 'string' && (model !== '' || providerId === 'nvidia_nim')) {
+  if (typeof outbound === 'string' && (model !== '' || providerId === 'eac_models')) {
     try { outbound = JSON.parse(outbound) }
     catch { throw new UpstreamError('aggregate request body is not valid JSON', CODE.client) }
     if (!isRecord(outbound)) throw new UpstreamError('aggregate request body must be a JSON object', CODE.client)
   }
-  if (providerId === 'nvidia_nim' && model === '') model = text(outbound?.model)
+  if (providerId === 'eac_models' && model === '') model = text(outbound?.model)
   requireVerifiedModel(providerId, model)
-  await requireNvidiaStar(providerId, access)
+  await requireEacStar(providerId, access)
   if (providerId === 'ofm_local') {
     const binding = hostLocalProvider(config)
     if (!binding || !binding.catalog.some(row => row.modelId === modelId && canAutoRouteLocal(row))) throw new UpstreamError('OFM Local model is not ready', CODE.client)
@@ -955,9 +986,10 @@ export async function postAggregateStreamed({ config, providerId, modelId, body,
     })
   }
   const resolved = resolveProvider(config, providerId)
+  const prepared = prepareChatReplay(outbound, history, resolved.wire, resolved.chatUrl)
   const bodyText = typeof outbound === 'string' ? outbound
-    : JSON.stringify({ ...outbound, ...(model === '' ? {} : { model }), stream: true })
-  return postCompatibleStreamed({
+    : JSON.stringify({ ...prepared.body, ...(model === '' ? {} : { model }), stream: true })
+  const result = await postCompatibleStreamed({
     url: resolved.chatUrl,
     headers: {
       ...resolved.headers,
@@ -974,8 +1006,9 @@ export async function postAggregateStreamed({ config, providerId, modelId, body,
     timeoutMs,
     secret: resolved.apiKey,
     label: resolved.provider.name,
-    fetch: resolved.managedLocal ? localDirectFetch : egressFetch,
+    fetch: providerFetch(resolved),
   })
+  return prepared.replayState ? { ...result, replayState: prepared.replayState } : result
 }
 
 /**
@@ -1005,7 +1038,7 @@ export async function postAggregateStreamed({ config, providerId, modelId, body,
 export async function postCompatibleStreamed({ url, headers, body, model = '', wire = 'chat', signal, onData, timeoutMs = TURN_TIMEOUT_MS, secret = '', label = 'the provider', fetch = egressFetch }) {
   let response
   try {
-    response = await fetch(url, {
+    const init = {
       method: 'POST',
       headers: {
         ...headers,
@@ -1014,7 +1047,8 @@ export async function postCompatibleStreamed({ url, headers, body, model = '', w
       body,
       redirect: 'error',
       signal,
-    })
+    }
+    response = await fetch(url, init)
   } catch (error) {
     if (signal?.aborted === true || error?.name === 'AbortError') throw new UpstreamError('request aborted', CODE.aborted)
     const detail = `model request to ${label} failed: ${error?.message ?? error}${transportCause(error)}`
